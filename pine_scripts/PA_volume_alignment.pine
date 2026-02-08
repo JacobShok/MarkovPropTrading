@@ -1,0 +1,209 @@
+//@version=6
+indicator("PA-Volume Alignment", "PA-Vol Align", overlay=false)
+
+import TradingView/ta/8
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+lowerTimeframeTooltip = "The indicator scans lower timeframe data to approximate up and down volume used in the delta calculation. By default, the timeframe is chosen automatically."
+ + " \n\nHigher timeframes provide more historical data, but the data will be less precise."
+useCustomTimeframeInput = input.bool(false, "Use custom timeframe", tooltip = lowerTimeframeTooltip)
+lowerTimeframeInput = input.timeframe("1", "Timeframe", active = useCustomTimeframeInput)
+
+showAlignmentScore = input.bool(true, "Show Alignment Score", group="Display")
+showColorBars = input.bool(true, "Color Bars by Alignment", group="Display")
+showDivergenceAlerts = input.bool(true, "Highlight Divergence", group="Display")
+
+// Alignment thresholds
+strongAlignmentThreshold = input.float(70, "Strong Alignment Threshold", minval=0, maxval=100, group="Thresholds")
+weakAlignmentThreshold = input.float(30, "Weak Alignment Threshold", minval=0, maxval=100, group="Thresholds")
+
+// ============================================================================
+// LOWER TIMEFRAME SELECTION
+// ============================================================================
+var lowerTimeframe = switch
+    useCustomTimeframeInput => lowerTimeframeInput
+    timeframe.isseconds     => "1S"
+    timeframe.isintraday    => "1"
+    timeframe.isdaily       => "5"
+    => "60"
+
+// ============================================================================
+// VOLUME DELTA CALCULATION
+// ============================================================================
+[openVolume, maxVolume, minVolume, lastVolume] = ta.requestVolumeDelta(lowerTimeframe)
+
+// ============================================================================
+// PRICE ACTION ANALYSIS
+// ============================================================================
+// Price change (close - open)
+priceChange = close - open
+priceChangePercent = (priceChange / open) * 100
+
+// Is PA bullish or bearish?
+isBullishPA = close > open
+isBearishPA = close < open
+isDoji = close == open
+
+// ============================================================================
+// VOLUME DELTA ANALYSIS
+// ============================================================================
+volumeDelta = lastVolume
+volumeDeltaChange = volumeDelta - openVolume
+
+// Is volume delta bullish or bearish?
+isBullishVolume = volumeDelta > 0
+isBearishVolume = volumeDelta < 0
+isNeutralVolume = volumeDelta == 0
+
+// ============================================================================
+// ALIGNMENT CALCULATION
+// ============================================================================
+// Check if PA and Volume Delta are aligned
+isAligned = (isBullishPA and isBullishVolume) or (isBearishPA and isBearishVolume)
+isDivergent = (isBullishPA and isBearishVolume) or (isBearishPA and isBullishVolume)
+
+// Normalize volume delta to compare with price action
+// We'll calculate alignment as a percentage score (0-100)
+// Higher score = stronger alignment
+
+// Calculate absolute values for comparison
+absPriceChange = math.abs(priceChange)
+absVolumeDelta = math.abs(volumeDelta)
+absVolumeChange = math.abs(volumeDeltaChange)
+
+// Alignment Score Calculation
+// Simpler approach: Base score on directional alignment + strength multiplier
+
+var float alignmentScore = 0
+
+if isDoji or isNeutralVolume
+    alignmentScore := 50 // Neutral
+else if isAligned
+    // Both moving in same direction - START at 60 (already good!)
+    // Then add strength bonus based on how strong each component is
+
+    // Volume Delta strength: what % of total volume is the delta?
+    volumeDeltaRatio = math.abs(volumeDelta) / volume
+    volumeBonus = math.min(30, volumeDeltaRatio * 100) // 0-30 bonus
+
+    // Price strength: how big is the candle body vs range?
+    candleRange = high - low
+    bodyRatio = candleRange > 0 ? math.abs(close - open) / candleRange : 0
+    priceBonus = bodyRatio * 10 // 0-10 bonus
+
+    // Base 60 + bonuses
+    alignmentScore := math.min(100, 60 + volumeBonus + priceBonus)
+else if isDivergent
+    // Moving in opposite directions - this is BAD
+    // The stronger the divergence, the lower the score
+    volumeDeltaRatio = math.abs(volumeDelta) / volume
+
+    // Start at 40, subtract based on how strong the divergence is
+    alignmentScore := math.max(0, 40 - (volumeDeltaRatio * 80))
+
+// Smooth the alignment score
+smoothedAlignment = ta.ema(alignmentScore, 3)
+
+// ============================================================================
+// ALIGNMENT CATEGORIES
+// ============================================================================
+isStrongAlignment = smoothedAlignment >= strongAlignmentThreshold
+isWeakAlignment = smoothedAlignment <= weakAlignmentThreshold
+isModerateAlignment = not isStrongAlignment and not isWeakAlignment
+
+// ============================================================================
+// PLOTTING
+// ============================================================================
+// Color scheme based on alignment
+alignColor = switch
+    isStrongAlignment and isAligned and isBullishPA => color.new(color.green, 0)
+    isStrongAlignment and isAligned and isBearishPA => color.new(color.red, 0)
+    isWeakAlignment or isDivergent => color.new(color.orange, 0)
+    => color.new(color.gray, 50)
+
+// Plot alignment score
+plot(smoothedAlignment, "Alignment Score", color=alignColor, linewidth=2)
+
+// Reference lines
+hline(50, "Neutral", color=color.gray, linestyle=hline.style_dotted)
+hline(strongAlignmentThreshold, "Strong Alignment", color=color.green, linestyle=hline.style_dashed)
+hline(weakAlignmentThreshold, "Weak Alignment", color=color.red, linestyle=hline.style_dashed)
+
+// Background coloring
+bgcolor(isStrongAlignment and isAligned ? color.new(color.green, 90) : na, title="Strong Alignment BG")
+bgcolor(isWeakAlignment or isDivergent ? color.new(color.red, 90) : na, title="Divergence BG")
+
+// ============================================================================
+// DIVERGENCE HIGHLIGHTING
+// ============================================================================
+if showDivergenceAlerts and isDivergent
+    label.new(bar_index, smoothedAlignment, "⚠️ DIVERGENCE",
+         style=label.style_label_down,
+         color=color.orange,
+         textcolor=color.white,
+         size=size.small)
+
+// ============================================================================
+// HISTOGRAM FOR VOLUME DELTA
+// ============================================================================
+// Show volume delta as histogram at bottom for reference
+volumeDeltaNormalized = (volumeDelta / volume) * 100
+volumeColor = volumeDelta > 0 ? color.new(color.teal, 30) : color.new(color.red, 30)
+plot(volumeDeltaNormalized, "Volume Delta %", style=plot.style_histogram, color=volumeColor)
+
+// ============================================================================
+// TABLE DISPLAY (Optional detailed info)
+// ============================================================================
+if showAlignmentScore and barstate.islast
+    var table infoTable = table.new(position.top_right, 2, 5,
+         border_width=1,
+         border_color=color.gray,
+         frame_color=color.gray,
+         frame_width=1)
+
+    table.cell(infoTable, 0, 0, "Status", bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, "", bgcolor=color.gray, text_color=color.white, text_size=size.small)
+
+    table.cell(infoTable, 0, 1, "Alignment Score", text_size=size.small)
+    table.cell(infoTable, 1, 1, str.tostring(smoothedAlignment, "#.##") + "%",
+         bgcolor=alignColor, text_color=color.white, text_size=size.small)
+
+    table.cell(infoTable, 0, 2, "PA Direction", text_size=size.small)
+    table.cell(infoTable, 1, 2, isBullishPA ? "🟢 Bullish" : isBearishPA ? "🔴 Bearish" : "⚪ Neutral",
+         text_size=size.small)
+
+    table.cell(infoTable, 0, 3, "Volume Delta", text_size=size.small)
+    table.cell(infoTable, 1, 3, isBullishVolume ? "🟢 Positive" : isBearishVolume ? "🔴 Negative" : "⚪ Neutral",
+         text_size=size.small)
+
+    table.cell(infoTable, 0, 4, "Alignment", text_size=size.small)
+    alignmentText = isStrongAlignment ? "✅ STRONG" : isWeakAlignment ? "⚠️ WEAK" : "➖ MODERATE"
+    table.cell(infoTable, 1, 4, alignmentText,
+         bgcolor=alignColor, text_color=color.white, text_size=size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+alertcondition(isStrongAlignment and isAligned and isBullishPA,
+     "Strong Bullish Alignment",
+     "Strong bullish alignment detected: PA and Volume Delta both bullish")
+
+alertcondition(isStrongAlignment and isAligned and isBearishPA,
+     "Strong Bearish Alignment",
+     "Strong bearish alignment detected: PA and Volume Delta both bearish")
+
+alertcondition(isDivergent and isBullishPA and isBearishVolume,
+     "Bullish PA / Bearish Volume Divergence",
+     "Divergence: Bullish PA but negative Volume Delta")
+
+alertcondition(isDivergent and isBearishPA and isBullishVolume,
+     "Bearish PA / Bullish Volume Divergence",
+     "Divergence: Bearish PA but positive Volume Delta")
+
+// Volume data check
+var cumVol = 0.
+cumVol += nz(volume)
+if barstate.islast and cumVol == 0
+    runtime.error("The data vendor doesn't provide volume data for this symbol.")

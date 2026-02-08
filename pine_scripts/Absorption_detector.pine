@@ -1,0 +1,432 @@
+//@version=6
+indicator("Advanced Absorption Detector [Order Flow]", shorttitle="Absorption", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// === Core Detection Settings ===
+var string G_CORE = "🎯 Core Detection Settings"
+volume_lookback = input.int(50, "Volume Lookback Period", minval=10, group=G_CORE, 
+    tooltip="Number of bars to calculate volume average and standard deviation")
+zscore_threshold = input.float(2.0, "Volume Z-Score Threshold", step=0.1, minval=1.0, group=G_CORE,
+    tooltip="Minimum standard deviations above average for volume anomaly (2.0 = 95th percentile)")
+wick_threshold = input.float(0.30, "Minimum Wick Size %", step=0.05, minval=0.1, maxval=0.9, group=G_CORE,
+    tooltip="Minimum wick size as percentage of bar range to qualify as significant rejection")
+delta_ltf = input.timeframe("1", "Delta Timeframe", group=G_CORE,
+    tooltip="Lower timeframe for delta calculation (1-minute recommended for best accuracy)")
+
+// === Confidence & Filtering ===
+var string G_CONF = "⭐ Confidence & Filtering"
+min_confidence = input.int(2, "Minimum Stars to Display", minval=1, maxval=5, group=G_CONF,
+    tooltip="Only show absorption signals with this confidence level or higher")
+require_multi_bar = input.bool(true, "Require Multi-Bar Confirmation", group=G_CONF,
+    tooltip="Wait for 2+ consecutive bars showing absorption at same level for bonus star")
+multi_bar_tolerance = input.float(0.3, "Multi-Bar Tolerance (% ATR)", step=0.1, group=G_CONF,
+    tooltip="How close consecutive bars must be to count as 'same level' (as % of ATR)")
+
+// === Visual Settings ===
+var string G_VIS = "🎨 Visual Settings"
+show_bubbles = input.bool(true, "Show Absorption Bubbles", group=G_VIS)
+show_labels = input.bool(true, "Show Confidence Labels", group=G_VIS)
+show_dashboard = input.bool(true, "Show Info Dashboard", group=G_VIS)
+bubble_transparency = input.int(30, "Bubble Transparency", minval=0, maxval=100, group=G_VIS)
+
+// === Alert Settings ===
+var string G_ALERT = "🔔 Alert Settings"
+alert_bullish = input.bool(true, "Alert on Bullish Absorption", group=G_ALERT)
+alert_bearish = input.bool(true, "Alert on Bearish Absorption", group=G_ALERT)
+alert_min_stars = input.int(3, "Minimum Stars for Alert", minval=1, maxval=5, group=G_ALERT)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// HELPER FUNCTIONS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Calculate ATR for dynamic thresholds
+atr_value = ta.atr(14)
+
+// Session detection (for future session-based calculations)
+is_new_session = ta.change(time("D")) != 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 1: CALCULATE DELTA (APPROXIMATION USING PRICE ACTION)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ALTERNATIVE METHOD: Calculate delta approximation
+// Since ta.volumeDelta() doesn't exist, we'll estimate buying/selling pressure
+// using price action and volume
+
+//returns close price and vol from each 1m bar 
+// Request lower timeframe data
+[ltf_close, ltf_volume] = request.security(syminfo.tickerid, delta_ltf, [close, volume], lookahead=barmerge.lookahead_off)
+
+// So depending on each 1m candles if it was bullish then its whole vol is buy vol and vice versa
+// Calculate delta approximation based on price movement
+// Positive close = buying pressure, negative close = selling pressure
+ltf_delta = ltf_close > ltf_close[1] ? ltf_volume : ltf_close < ltf_close[1] ? -ltf_volume : 0
+
+// Accumulate deltas across the current bar's timeframe
+var float cumulative_delta = 0.0
+var float delta_high = 0.0
+var float delta_low = 0.0
+
+// Detect new bar on current timeframe so in my case the 5m
+is_new_bar = ta.change(time(timeframe.period)) != 0
+
+// somehow for each 5m bar in the past and present the code is able to loop thorugh this and get every 1m candle of the 5m chart
+if is_new_bar
+    // Reset accumulator for new bar
+    cumulative_delta := ltf_delta
+    delta_high := ltf_delta
+    delta_low := ltf_delta
+else
+    // Accumulate delta from lower timeframe bars
+    cumulative_delta += ltf_delta
+    delta_high := math.max(delta_high, ltf_delta)
+    delta_low := math.min(delta_low, ltf_delta)
+
+// Net delta for current bar
+bar_delta = cumulative_delta
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 2: VOLUME ANOMALY DETECTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+// does a simple ma of volume for the past lookback bars 
+avg_volume = ta.sma(volume, volume_lookback)
+// calcuates the populaton sdv of the volume of the lookback bars 
+stdev_volume = ta.stdev(volume, volume_lookback)
+// just gets the z score of the volume of the past 5 1m candles
+volume_zscore = stdev_volume > 0 ? (volume - avg_volume) / stdev_volume : 0
+// determines the volume anamoly by the abs value of z score
+volume_anomaly = volume_zscore >= zscore_threshold
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 3: PRICE ACTION ANALYSIS
+// ══════════════════════════════════════════════════════════════════════════════
+
+price_change = close - open
+bar_range = high - low
+
+upper_wick = high - math.max(open, close)
+lower_wick = math.min(open, close) - low
+
+upper_wick_pct = bar_range > 0 ? upper_wick / bar_range : 0
+lower_wick_pct = bar_range > 0 ? lower_wick / bar_range : 0
+
+body_size = math.abs(close - open)
+body_pct = bar_range > 0 ? body_size / bar_range : 0
+
+significant_upper_wick = upper_wick_pct >= wick_threshold
+significant_lower_wick = lower_wick_pct >= wick_threshold
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 4: DELTA DIVERGENCE ANALYSIS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Calculate delta statistics
+// does a sma of the delta and volume lookback
+avg_delta = ta.sma(bar_delta, volume_lookback)
+// gets the stdev of all the bar delta in the volume lookback
+stdev_delta = ta.stdev(bar_delta, volume_lookback)
+// gets the z score of the current bar delta
+delta_zscore = stdev_delta > 0 ? (bar_delta - avg_delta) / stdev_delta : 0
+
+// Strong delta divergence
+strong_negative_delta = delta_zscore < -2.0  // Selling pressure
+strong_positive_delta = delta_zscore > 2.0   // Buying pressure
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 5: ABSORPTION DETECTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+// BULLISH ABSORPTION (Support):
+bullish_absorption = bar_delta < 0 and 
+                     volume_anomaly and
+                     (close >= open or significant_lower_wick)
+
+// BEARISH ABSORPTION (Resistance):
+bearish_absorption = bar_delta > 0 and
+                     volume_anomaly and
+                     (close <= open or significant_upper_wick)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 6: MULTI-BAR ABSORPTION DETECTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+var float prev_bull_level = na
+var int prev_bull_bar = 0
+var float prev_bear_level = na
+var int prev_bear_bar = 0
+
+var bool multi_bar_bull_bonus = false
+var bool multi_bar_bear_bonus = false
+
+tolerance_range = atr_value * multi_bar_tolerance
+
+if bullish_absorption
+    current_level = low
+    if not na(prev_bull_level) and 
+       math.abs(current_level - prev_bull_level) <= tolerance_range and
+       bar_index == prev_bull_bar + 1
+        multi_bar_bull_bonus := true
+    else
+        multi_bar_bull_bonus := false
+    prev_bull_level := current_level
+    prev_bull_bar := bar_index
+else
+    multi_bar_bull_bonus := false
+
+if bearish_absorption
+    current_level = high
+    if not na(prev_bear_level) and
+       math.abs(current_level - prev_bear_level) <= tolerance_range and
+       bar_index == prev_bear_bar + 1
+        multi_bar_bear_bonus := true
+    else
+        multi_bar_bear_bonus := false
+    prev_bear_level := current_level
+    prev_bear_bar := bar_index
+else
+    multi_bar_bear_bonus := false
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 7: CONFIDENCE SCORING (5-STAR SYSTEM)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var float bull_confidence = 0.0
+var float bear_confidence = 0.0
+
+if bullish_absorption
+    bull_confidence := 1.0
+    
+    if volume_zscore >= 2.0
+        bull_confidence += 1.0
+    
+    if volume_zscore >= 3.0
+        bull_confidence += 1.0
+    
+    if math.abs(delta_zscore) >= 2.0
+        bull_confidence += 1.0
+    
+    if lower_wick_pct >= 0.4
+        bull_confidence += 1.0
+    
+    if require_multi_bar and multi_bar_bull_bonus
+        bull_confidence += 1.0
+    
+    bull_confidence := math.min(bull_confidence, 5.0)
+else
+    bull_confidence := 0.0
+
+if bearish_absorption
+    bear_confidence := 1.0
+    
+    if volume_zscore >= 2.0
+        bear_confidence += 1.0
+    
+    if volume_zscore >= 3.0
+        bear_confidence += 1.0
+    
+    if math.abs(delta_zscore) >= 2.0
+        bear_confidence += 1.0
+    
+    if upper_wick_pct >= 0.4
+        bear_confidence += 1.0
+    
+    if require_multi_bar and multi_bar_bear_bonus
+        bear_confidence += 1.0
+    
+    bear_confidence := math.min(bear_confidence, 5.0)
+else
+    bear_confidence := 0.0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 8: VISUALIZATION
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Color gradients based on confidence
+get_bull_color(conf) =>
+    color.from_gradient(conf, 1, 5, 
+        color.new(color.green, 70), 
+        color.new(color.green, bubble_transparency))
+
+get_bear_color(conf) =>
+    color.from_gradient(conf, 1, 5,
+        color.new(color.red, 70),
+        color.new(color.red, bubble_transparency))
+
+// Bubble size based on confidence
+get_bubble_size(conf) =>
+    conf >= 5 ? size.huge : conf >= 4 ? size.large : conf >= 3 ? size.normal : conf >= 2 ? size.small : size.tiny
+
+// **FIX: Move plotshape to global scope with conditional**
+bull_show = show_bubbles and bullish_absorption and bull_confidence >= min_confidence
+bear_show = show_bubbles and bearish_absorption and bear_confidence >= min_confidence
+
+bull_bubble_color = bull_show ? get_bull_color(bull_confidence) : na
+bear_bubble_color = bear_show ? get_bear_color(bear_confidence) : na
+
+bull_bubble_size = bull_show ? get_bubble_size(bull_confidence) : size.tiny
+bear_bubble_size = bear_show ? get_bubble_size(bear_confidence) : size.tiny
+
+// Bullish bubbles - separate plotshape for each size
+plotshape(bull_show and bull_confidence >= 5 ? low : na, "Bull Huge", shape.circle, location.absolute, bull_bubble_color, size=size.huge)
+plotshape(bull_show and bull_confidence == 4 ? low : na, "Bull Large", shape.circle, location.absolute, bull_bubble_color, size=size.large)
+plotshape(bull_show and bull_confidence == 3 ? low : na, "Bull Normal", shape.circle, location.absolute, bull_bubble_color, size=size.normal)
+plotshape(bull_show and bull_confidence == 2 ? low : na, "Bull Small", shape.circle, location.absolute, bull_bubble_color, size=size.small)
+plotshape(bull_show and bull_confidence == 1 ? low : na, "Bull Tiny", shape.circle, location.absolute, bull_bubble_color, size=size.tiny)
+
+// Bearish bubbles - separate plotshape for each size
+plotshape(bear_show and bear_confidence >= 5 ? high : na, "Bear Huge", shape.circle, location.absolute, bear_bubble_color, size=size.huge)
+plotshape(bear_show and bear_confidence == 4 ? high : na, "Bear Large", shape.circle, location.absolute, bear_bubble_color, size=size.large)
+plotshape(bear_show and bear_confidence == 3 ? high : na, "Bear Normal", shape.circle, location.absolute, bear_bubble_color, size=size.normal)
+plotshape(bear_show and bear_confidence == 2 ? high : na, "Bear Small", shape.circle, location.absolute, bear_bubble_color, size=size.small)
+plotshape(bear_show and bear_confidence == 1 ? high : na, "Bear Tiny", shape.circle, location.absolute, bear_bubble_color, size=size.tiny)
+
+// Display labels
+if show_labels and bull_show
+    label_y = low - (atr_value * 0.5)
+    label_text = "⭐ " + str.tostring(bull_confidence, "#") + " ⭐"
+    tooltip_text = "BULLISH ABSORPTION\n" +
+                  "Confidence: " + str.tostring(bull_confidence, "#") + "/5 stars\n" +
+                  "Volume Z-Score: " + str.tostring(volume_zscore, "#.##") + "\n" +
+                  "Delta Z-Score: " + str.tostring(delta_zscore, "#.##") + "\n" +
+                  "Lower Wick: " + str.tostring(lower_wick_pct * 100, "#.#") + "%\n" +
+                  "Net Delta: " + str.tostring(bar_delta, "#") + "\n" +
+                  (multi_bar_bull_bonus ? "✓ Multi-bar confirmation" : "")
+    
+    label.new(bar_index, label_y, label_text, 
+             color=color.new(color.green, 0),
+             textcolor=color.white,
+             style=label.style_label_up,
+             size=size.small,
+             tooltip=tooltip_text)
+
+if show_labels and bear_show
+    label_y = high + (atr_value * 0.5)
+    label_text = "⭐ " + str.tostring(bear_confidence, "#") + " ⭐"
+    tooltip_text = "BEARISH ABSORPTION\n" +
+                  "Confidence: " + str.tostring(bear_confidence, "#") + "/5 stars\n" +
+                  "Volume Z-Score: " + str.tostring(volume_zscore, "#.##") + "\n" +
+                  "Delta Z-Score: " + str.tostring(delta_zscore, "#.##") + "\n" +
+                  "Upper Wick: " + str.tostring(upper_wick_pct * 100, "#.#") + "%\n" +
+                  "Net Delta: " + str.tostring(bar_delta, "#") + "\n" +
+                  (multi_bar_bear_bonus ? "✓ Multi-bar confirmation" : "")
+    
+    label.new(bar_index, label_y, label_text,
+             color=color.new(color.red, 0),
+             textcolor=color.white,
+             style=label.style_label_down,
+             size=size.small,
+             tooltip=tooltip_text)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 9: INFO DASHBOARD
+// ══════════════════════════════════════════════════════════════════════════════
+
+if show_dashboard
+    var table dashboard = table.new(position.top_right, 2, 6, 
+                                     border_width=1,
+                                     border_color=color.gray,
+                                     frame_width=1,
+                                     frame_color=color.gray)
+    
+    table.cell(dashboard, 0, 0, "🎯 Absorption Detector", 
+              bgcolor=color.new(color.blue, 70),
+              text_color=color.white,
+              text_size=size.normal)
+    table.cell(dashboard, 1, 0, "Status",
+              bgcolor=color.new(color.blue, 70),
+              text_color=color.white,
+              text_size=size.normal)
+    
+    table.cell(dashboard, 0, 1, "Volume Z-Score",
+              bgcolor=color.new(color.black, 80),
+              text_color=color.white,
+              text_size=size.small)
+    vol_color = volume_anomaly ? color.yellow : color.gray
+    table.cell(dashboard, 1, 1, str.tostring(volume_zscore, "#.##"),
+              bgcolor=color.new(vol_color, 70),
+              text_color=color.white,
+              text_size=size.small)
+    
+    table.cell(dashboard, 0, 2, "Net Delta",
+              bgcolor=color.new(color.black, 80),
+              text_color=color.white,
+              text_size=size.small)
+    delta_color = bar_delta > 0 ? color.green : bar_delta < 0 ? color.red : color.gray
+    table.cell(dashboard, 1, 2, str.tostring(bar_delta, "#"),
+              bgcolor=color.new(delta_color, 70),
+              text_color=color.white,
+              text_size=size.small)
+    
+    table.cell(dashboard, 0, 3, "Delta Z-Score",
+              bgcolor=color.new(color.black, 80),
+              text_color=color.white,
+              text_size=size.small)
+    table.cell(dashboard, 1, 3, str.tostring(delta_zscore, "#.##"),
+              bgcolor=color.new(color.gray, 70),
+              text_color=color.white,
+              text_size=size.small)
+    
+    table.cell(dashboard, 0, 4, "Current Signal",
+              bgcolor=color.new(color.black, 80),
+              text_color=color.white,
+              text_size=size.small)
+    
+    signal_text = bull_show ? 
+                  "🟢 BULL " + str.tostring(bull_confidence, "#") + "⭐" :
+                  bear_show ?
+                  "🔴 BEAR " + str.tostring(bear_confidence, "#") + "⭐" :
+                  "---"
+    signal_color = bull_show ? color.green :
+                   bear_show ? color.red : color.gray
+    
+    table.cell(dashboard, 1, 4, signal_text,
+              bgcolor=color.new(signal_color, 70),
+              text_color=color.white,
+              text_size=size.small)
+    
+    table.cell(dashboard, 0, 5, "💡 Hover bubbles for details",
+              bgcolor=color.new(color.gray, 85),
+              text_color=color.white,
+              text_size=size.tiny)
+    table.merge_cells(dashboard, 0, 5, 1, 5)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STEP 10: ALERTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+if alert_bullish and bullish_absorption and bull_confidence >= alert_min_stars and barstate.isconfirmed
+    alert_message = "🟢 BULLISH ABSORPTION DETECTED\n" +
+                   "Symbol: " + syminfo.ticker + "\n" +
+                   "Timeframe: " + timeframe.period + "\n" +
+                   "Confidence: " + str.tostring(bull_confidence, "#") + "/5 stars\n" +
+                   "Price: " + str.tostring(close, "#.##") + "\n" +
+                   "Volume Z-Score: " + str.tostring(volume_zscore, "#.##") + "\n" +
+                   "Delta: " + str.tostring(bar_delta, "#") + "\n" +
+                   "Level: " + str.tostring(low, "#.##")
+    
+    alert(alert_message, alert.freq_once_per_bar)
+
+if alert_bearish and bearish_absorption and bear_confidence >= alert_min_stars and barstate.isconfirmed
+    alert_message = "🔴 BEARISH ABSORPTION DETECTED\n" +
+                   "Symbol: " + syminfo.ticker + "\n" +
+                   "Timeframe: " + timeframe.period + "\n" +
+                   "Confidence: " + str.tostring(bear_confidence, "#") + "/5 stars\n" +
+                   "Price: " + str.tostring(close, "#.##") + "\n" +
+                   "Volume Z-Score: " + str.tostring(volume_zscore, "#.##") + "\n" +
+                   "Delta: " + str.tostring(bar_delta, "#") + "\n" +
+                   "Level: " + str.tostring(high, "#.##")
+    
+    alert(alert_message, alert.freq_once_per_bar)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// DEBUG: Background coloring
+// ══════════════════════════════════════════════════════════════════════════════
+
+bgcolor(volume_anomaly ? color.new(color.yellow, 95) : na, title="Volume Spike")
+bgcolor(strong_negative_delta ? color.new(color.red, 97) : 
+        strong_positive_delta ? color.new(color.green, 97) : na, 
+        title="Delta Extreme")
